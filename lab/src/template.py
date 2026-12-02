@@ -48,21 +48,49 @@ def run_delete_visibility_drill(
         - tombstone_events: List[Dict[str, Any]]  (events with key == delete_shipment_id and value is None)
         - cdc_hop_statuses: List[str]  (ordered statuses captured in WAL for hop_shipment_id)
     """
-    # TODO 1: Implement Milestone 1 using SourceDatabase:
-    # 1. Load seed shipments from seed_path (default: RAW_DATA_DIR / "logix_shipments_seed.json")
-    # 2. Create replication slot "logix_m1_slot" at start_lsn=0
-    # 3. Insert all seed shipments
-    # 4. Update hop_shipment_id: IN_TRANSIT -> DELIVERY_FAILED -> COD_COLLECTED
-    # 5. Hard-delete delete_shipment_id
-    # 6. Compare extract_nightly_batch() vs. read_cdc_events("logix_m1_slot", include_tombstones=True)
-    _ = (seed_path, delete_shipment_id, hop_shipment_id)
+    if seed_path is None:
+        seed_path = RAW_DATA_DIR / "logix_shipments_seed.json"
+    shipments = json.loads(seed_path.read_text(encoding="utf-8"))
+    db = SourceDatabase()
+    slot_name = "logix_m1_slot"
+    db.create_replication_slot(slot_name, start_lsn=0)
+    for shipment in shipments:
+        db.insert_shipment(shipment)
+
+    db.update_shipment_status(hop_shipment_id, "IN_TRANSIT", 1764661000000)
+    db.update_shipment_status(hop_shipment_id, "DELIVERY_FAILED", 1764662000000)
+    db.update_shipment_status(hop_shipment_id, "COD_COLLECTED", 1764663000000)
+    db.hard_delete_shipment(delete_shipment_id, 1764664000000)
+
+    batch_rows = db.extract_nightly_batch(since_ts_ms=0)
+    batch_shipment_ids = [row["shipment_id"] for row in batch_rows]
+    cdc_events = db.read_cdc_events(slot_name, include_tombstones=True, advance_slot=True)
+    cdc_delete_events = []
+    tombstone_events = []
+    cdc_hop_statuses = []
+    for event in cdc_events:
+        shipment_id = event["key"]
+        value = event["value"]
+        if value is None:
+            if shipment_id == delete_shipment_id:
+                tombstone_events.append(event)
+            continue
+
+        if shipment_id == delete_shipment_id and value["op"] == "d":
+            cdc_delete_events.append(event)
+        if shipment_id == hop_shipment_id and value["after"] is not None:
+            cdc_hop_statuses.append(value["after"]["status"])
+
     return {
-        "batch_shipment_ids": [],
-        "batch_saw_delete": True,
-        "batch_saw_intermediate_failed": True,
-        "cdc_delete_events": [],
-        "tombstone_events": [],
-        "cdc_hop_statuses": [],
+        "batch_shipment_ids": batch_shipment_ids,
+        "batch_saw_delete": delete_shipment_id in batch_shipment_ids,
+        "batch_saw_intermediate_failed": any(
+            row["shipment_id"] == hop_shipment_id and row["status"] == "DELIVERY_FAILED"
+            for row in batch_rows
+        ),
+        "cdc_delete_events": cdc_delete_events,
+        "tombstone_events": tombstone_events,
+        "cdc_hop_statuses": cdc_hop_statuses,
     }
 
 
